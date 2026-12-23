@@ -1,0 +1,204 @@
+//! Emit to [Socket.IO](https://socket.io) clients from Rust, through the Redis channels of `@socket.io/redis-adapter`.
+//!
+//! The Node.js servers keep the connections; this publishes the same messages they send each other, so no change is
+//! needed on their side. It works with the classic adapter (`createAdapter`), not the sharded or streams ones.
+//!
+//! ```no_run
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let redis = redis::Client::open("redis://127.0.0.1")?.get_multiplexed_async_connection().await?;
+//! let io = socketio_redis_emitter::Emitter::new(redis);
+//! io.to("room1").emit("hello", &serde_json::json!({ "from": "rust" })).await?;
+//! io.of("/admin").except("room2").emit("refresh", &()).await?;
+//! # Ok(()) }
+//! ```
+//!
+//! Redis pub/sub keeps nothing: a message published while a server is disconnected from Redis is lost for its clients.
+#![forbid(unsafe_code)]
+
+use redis::aio::ConnectionLike;
+use serde::Serialize;
+
+/// Socket.IO's EVENT packet type.
+const EVENT: u8 = 2;
+/// A server ignores messages with its own id (six random characters), never this one.
+const UID: &str = "emitter";
+
+#[derive(Serialize)]
+struct Packet<'a, T: ?Sized> {
+    r#type: u8,
+    data: (&'a str, &'a T),
+    nsp: &'a str,
+}
+
+#[derive(Serialize)]
+struct Options<'a> {
+    rooms: &'a [String],
+    except: &'a [String],
+    flags: Flags,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Flags {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    volatile: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compress: Option<bool>,
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    Redis(redis::RedisError),
+    /// The payload can't be written as MessagePack.
+    Payload(rmp_serde::encode::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Redis(e) => write!(f, "redis: {e}"),
+            Error::Payload(e) => write!(f, "payload: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Redis(e) => Some(e),
+            Error::Payload(e) => Some(e),
+        }
+    }
+}
+
+/// Emits to one namespace. Cheap to clone if the connection is.
+#[derive(Clone)]
+pub struct Emitter<C> {
+    connection: C,
+    key: String,
+    namespace: String,
+}
+
+impl<C: ConnectionLike + Clone> Emitter<C> {
+    /// The main namespace (`/`), with the adapter's default key (`socket.io`).
+    pub fn new(connection: C) -> Self {
+        Emitter {
+            connection,
+            key: "socket.io".into(),
+            namespace: "/".into(),
+        }
+    }
+
+    /// The `key` option the servers' adapter was created with.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self
+    }
+
+    /// The same emitter for another namespace.
+    pub fn of(&self, namespace: &str) -> Self {
+        let namespace = if namespace.starts_with('/') {
+            namespace.to_string()
+        } else {
+            format!("/{namespace}")
+        };
+        Emitter {
+            connection: self.connection.clone(),
+            key: self.key.clone(),
+            namespace,
+        }
+    }
+
+    pub fn to(&self, room: impl Into<String>) -> Broadcast<'_, C> {
+        self.broadcast().to(room)
+    }
+
+    pub fn except(&self, room: impl Into<String>) -> Broadcast<'_, C> {
+        self.broadcast().except(room)
+    }
+
+    /// To every client of the namespace.
+    pub async fn emit<T: Serialize + ?Sized>(&self, event: &str, payload: &T) -> Result<(), Error> {
+        self.broadcast().emit(event, payload).await
+    }
+
+    pub fn broadcast(&self) -> Broadcast<'_, C> {
+        Broadcast {
+            emitter: self,
+            rooms: Vec::new(),
+            except: Vec::new(),
+            flags: Flags::default(),
+        }
+    }
+}
+
+/// One message being addressed.
+#[must_use = "nothing is sent until `emit`"]
+pub struct Broadcast<'a, C> {
+    emitter: &'a Emitter<C>,
+    rooms: Vec<String>,
+    except: Vec<String>,
+    flags: Flags,
+}
+
+impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
+    /// Adds a room: clients in any of them get the message, once.
+    pub fn to(mut self, room: impl Into<String>) -> Self {
+        let room = room.into();
+        if !self.rooms.contains(&room) {
+            self.rooms.push(room);
+        }
+        self
+    }
+
+    pub fn except(mut self, room: impl Into<String>) -> Self {
+        self.except.push(room.into());
+        self
+    }
+
+    /// May be dropped for a client that isn't ready to receive it.
+    pub fn volatile(mut self) -> Self {
+        self.flags.volatile = true;
+        self
+    }
+
+    pub fn compress(mut self, compress: bool) -> Self {
+        self.flags.compress = Some(compress);
+        self
+    }
+
+    pub async fn emit<T: Serialize + ?Sized>(self, event: &str, payload: &T) -> Result<(), Error> {
+        let message = self.message(event, payload)?;
+        let mut connection = self.emitter.connection.clone();
+        redis::cmd("PUBLISH")
+            .arg(self.channel())
+            .arg(message)
+            .query_async::<()>(&mut connection)
+            .await
+            .map_err(Error::Redis)
+    }
+
+    /// A single room gets its own channel, so servers with nobody in it skip the message without decoding it.
+    fn channel(&self) -> String {
+        let base = format!("{}#{}#", self.emitter.key, self.emitter.namespace);
+        match self.rooms.as_slice() {
+            [room] => format!("{base}{room}#"),
+            _ => base,
+        }
+    }
+
+    fn message<T: Serialize + ?Sized>(&self, event: &str, payload: &T) -> Result<Vec<u8>, Error> {
+        let packet = Packet {
+            r#type: EVENT,
+            data: (event, payload),
+            nsp: &self.emitter.namespace,
+        };
+        let options = Options {
+            rooms: &self.rooms,
+            except: &self.except,
+            flags: self.flags,
+        };
+        // Field names, not positions: the servers read these as JavaScript objects.
+        rmp_serde::to_vec_named(&(UID, packet, options)).map_err(Error::Payload)
+    }
+}
