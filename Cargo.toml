@@ -2,13 +2,13 @@
 name = "socketio-redis-emitter"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 description = "Emit to Socket.IO rooms from Rust through Redis: wire-compatible with @socket.io/redis-adapter for Node.js"
 repository = "https://github.com/TrigglowStudios/socketio-redis-emitter"
 keywords = ["socketio", "websocket", "redis", "emitter"]
 categories = ["web-programming::websocket", "asynchronous"]
-exclude = ["/interop"]
+exclude = ["/interop", "/.github"]
 
 [dependencies]
 redis = { version = "1", default-features = false, features = ["aio"] }

@@ -14,6 +14,7 @@
 //!
 //! Redis pub/sub keeps nothing: a message published while a server is disconnected from Redis is lost for its clients.
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 use redis::aio::ConnectionLike;
 use serde::Serialize;
@@ -45,9 +46,11 @@ struct Flags {
     compress: Option<bool>,
 }
 
+/// Why a message wasn't sent.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
+    /// Redis refused the message or can't be reached.
     Redis(redis::RedisError),
     /// The payload can't be written as MessagePack.
     Payload(rmp_serde::encode::Error),
@@ -109,10 +112,12 @@ impl<C: ConnectionLike + Clone> Emitter<C> {
         }
     }
 
+    /// Starts a message for the clients in a room.
     pub fn to(&self, room: impl Into<String>) -> Broadcast<'_, C> {
         self.broadcast().to(room)
     }
 
+    /// Starts a message for every client that isn't in a room.
     pub fn except(&self, room: impl Into<String>) -> Broadcast<'_, C> {
         self.broadcast().except(room)
     }
@@ -122,6 +127,7 @@ impl<C: ConnectionLike + Clone> Emitter<C> {
         self.broadcast().emit(event, payload).await
     }
 
+    /// Starts a message with no rooms yet: as it is, for every client of the namespace.
     pub fn broadcast(&self) -> Broadcast<'_, C> {
         Broadcast {
             emitter: self,
@@ -151,6 +157,7 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
         self
     }
 
+    /// Leaves out the clients in a room.
     pub fn except(mut self, room: impl Into<String>) -> Self {
         self.except.push(room.into());
         self
@@ -162,11 +169,13 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
         self
     }
 
+    /// Whether the servers compress the message (they do by default, if compression is on).
     pub fn compress(mut self, compress: bool) -> Self {
         self.flags.compress = Some(compress);
         self
     }
 
+    /// Sends the message.
     pub async fn emit<T: Serialize + ?Sized>(self, event: &str, payload: &T) -> Result<(), Error> {
         let message = self.message(event, payload)?;
         let mut connection = self.emitter.connection.clone();
