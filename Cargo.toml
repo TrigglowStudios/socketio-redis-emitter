@@ -10,6 +10,12 @@ keywords = ["socketio", "websocket", "redis", "emitter"]
 categories = ["web-programming::websocket", "asynchronous"]
 exclude = ["/interop", "/.github"]
 
+[features]
+default = ["tokio"]
+# The async runtime of the Redis connection: one of them is needed.
+tokio = ["redis/tokio-comp"]
+smol = ["redis/smol-comp"]
+
 [dependencies]
 redis = { version = "1", default-features = false, features = ["aio"] }
 rmp-serde = "1"

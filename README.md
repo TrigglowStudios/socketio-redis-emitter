@@ -11,7 +11,7 @@ connections and need no change; this crate is the Rust counterpart of
 
 ```bash
 cargo add socketio-redis-emitter --git https://github.com/TrigglowStudios/socketio-redis-emitter
-cargo add redis --features tokio-comp
+cargo add redis
 ```
 
 ## Use
@@ -29,7 +29,7 @@ The payload is anything that implements `serde::Serialize`. If the adapter was c
 
 It works with any async connection of the [`redis`](https://crates.io/crates/redis) crate, `ConnectionManager` included.
 
-Needs Rust 1.88 or later.
+It runs on Tokio by default; for smol, use `default-features = false, features = ["smol"]`. Needs Rust 1.88 or later.
 
 ## Limits
 
