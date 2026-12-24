@@ -27,7 +27,10 @@ before(async () => {
     closers.push(() => (server.close(), pub.disconnect(), sub.disconnect()));
     const port = server.httpServer.address().port;
     for (const nsp of ['/', '/admin']) {
-      server.of(nsp).on('connection', (socket) => socket.join(socket.handshake.auth.rooms));
+      server.of(nsp).on('connection', (socket) => {
+        socket.data = { server: s, list: [1, null] };
+        socket.join(socket.handshake.auth.rooms);
+      });
       const name = `${nsp}${s}`;
       const socket = connect(`http://127.0.0.1:${port}${nsp}`, { auth: { rooms: [`server${s}`, 'all'] }, transports: ['websocket'] });
       clients[name] = socket;
@@ -62,6 +65,21 @@ test('counts a socket in several rooms once', async () => assert.equal(await cou
 test('counts everyone in the namespace', async () => assert.equal(await count('/admin', '-'), 2));
 test('counts nobody in an empty room', async () => assert.equal(await count('/', 'nobody'), 0));
 test('counts nobody without servers', async () => assert.equal(await count('/other', 'all'), 0));
+
+const fetched = async (...args) => {
+  const { stdout } = await promisify(execFile)(path.join(path.dirname(bin), 'fetch_sockets'), args, { timeout: 5000 });
+  return stdout.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line)).sort((a, b) => (a.data.server < b.data.server ? -1 : 1));
+};
+test('fetches the sockets of a room with their rooms and data', async () => {
+  const found = await fetched('/', 'all', '-');
+  assert.deepEqual(found.map(({ id, rooms, data }) => [id, rooms, data]), ['1', '2'].map((s) => {
+    const { id } = clients[`/${s}`];
+    return [id, [id, `server${s}`, 'all'], { server: s, list: [1, null] }];
+  }));
+});
+test('fetches them except those of another room', async () =>
+  assert.deepEqual((await fetched('/admin', '-', 'server2')).map(({ id }) => id), [clients['/admin1'].id]));
+test('fetches nobody from an empty room', async () => assert.deepEqual(await fetched('/', 'nobody', '-'), []));
 
 // Last: it leaves the servers without some of their clients.
 const disconnect = async (...args) => {

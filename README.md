@@ -42,6 +42,15 @@ let online = tokio::time::timeout(Duration::from_secs(1), io.to("room1").sockets
 println!("{} clients in room1", online.len());
 ```
 
+`fetch_sockets` is `fetchSockets()`: also their rooms and what the servers keep in `socket.data`, leaving out the rooms in
+`except`:
+
+```rust
+for socket in io.to("room1").except("staff").fetch_sockets(&client).await? {
+    println!("{} is in {:?}: {}", socket.id, socket.rooms, socket.data);
+}
+```
+
 ### Disconnect
 
 ```rust

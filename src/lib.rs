@@ -18,6 +18,7 @@
 
 use futures_util::StreamExt;
 use redis::aio::ConnectionLike;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::hash::{BuildHasher, RandomState};
@@ -31,6 +32,8 @@ const UID: &str = "emitter";
 const SOCKETS: u8 = 0;
 /// The request that disconnects them.
 const DISCONNECT: u8 = 4;
+/// The request that asks each server for all it knows of some sockets.
+const FETCH: u8 = 5;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +42,15 @@ struct Request<'a> {
     request_id: &'a str,
     r#type: u8,
     rooms: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Fetch<'a> {
+    uid: &'a str,
+    request_id: &'a str,
+    r#type: u8,
+    opts: Options<'a>,
 }
 
 #[derive(Serialize)]
@@ -51,9 +63,31 @@ struct Disconnect<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Response {
+struct Response<T> {
     request_id: String,
-    sockets: Option<Vec<String>>,
+    #[serde(default = "none")]
+    sockets: Option<Vec<T>>,
+}
+
+fn none<T>() -> Option<Vec<T>> {
+    None
+}
+
+/// A client of some server, as that server knows it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[non_exhaustive]
+pub struct RemoteSocket {
+    /// `socket.id`.
+    pub id: String,
+    /// `socket.rooms`: the one with its own id is among them.
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    /// `socket.data`, what the server keeps about it.
+    #[serde(default)]
+    pub data: serde_json::Value,
+    /// `socket.handshake`: headers, query, address, `auth`... It may carry the credentials the client connected with.
+    #[serde(default)]
+    pub handshake: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -171,7 +205,7 @@ impl<C: ConnectionLike + Clone> Emitter<C> {
 }
 
 /// One message being addressed.
-#[must_use = "nothing is sent until `emit`, `disconnect` or `sockets`"]
+#[must_use = "nothing is sent until `emit`, `disconnect`, `sockets` or `fetch_sockets`"]
 pub struct Broadcast<'a, C> {
     emitter: &'a Emitter<C>,
     rooms: Vec<String>,
@@ -247,9 +281,6 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
     /// It waits until every server has answered, so give it a time limit: one that has just died counts as a server
     /// until Redis notices.
     pub async fn sockets(self, client: &redis::Client) -> Result<HashSet<String>, Error> {
-        let Emitter { key, namespace, .. } = self.emitter;
-        let requests = self.requests();
-        let responses = format!("{key}-response#{namespace}#");
         let id = request_id();
         let request = Request {
             uid: UID,
@@ -257,7 +288,35 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
             r#type: SOCKETS,
             rooms: &self.rooms,
         };
-        let request = json(&request)?;
+        let sockets = self.ask(client, &id, &request).await?;
+        Ok(sockets.into_iter().collect())
+    }
+
+    /// The same as `fetchSockets()` in Node.js: the sockets this message would reach, on every server, with their rooms
+    /// and their `socket.data`.
+    ///
+    /// It asks and waits as [`sockets`](Self::sockets) does, so give it a time limit too.
+    pub async fn fetch_sockets(self, client: &redis::Client) -> Result<Vec<RemoteSocket>, Error> {
+        let id = request_id();
+        let request = Fetch {
+            uid: UID,
+            request_id: &id,
+            r#type: FETCH,
+            opts: self.options(),
+        };
+        self.ask(client, &id, &request).await
+    }
+
+    /// Asks every server and puts together the sockets they answer with.
+    async fn ask<T: DeserializeOwned>(
+        &self,
+        client: &redis::Client,
+        id: &str,
+        request: &impl Serialize,
+    ) -> Result<Vec<T>, Error> {
+        let Emitter { key, namespace, .. } = self.emitter;
+        let responses = format!("{key}-response#{namespace}#");
+        let request = json(request)?;
 
         let mut answers = client.get_async_pubsub().await.map_err(Error::Redis)?;
         // Servers with `publishOnSpecificResponseChannel` answer in the second one.
@@ -267,12 +326,12 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
 
         let mut connection = self.emitter.connection.clone();
         let mut servers: usize = redis::cmd("PUBLISH")
-            .arg(requests)
+            .arg(self.requests())
             .arg(request)
             .query_async(&mut connection)
             .await
             .map_err(Error::Redis)?;
-        let mut sockets = HashSet::new();
+        let mut sockets = Vec::new();
         let mut answers = answers.on_message();
         while servers > 0 {
             let Some(message) = answers.next().await else {
@@ -280,7 +339,7 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
                 return Err(Error::Redis(gone.into()));
             };
             // Answers to the servers' own requests come here too, some of them in MessagePack.
-            let answer = serde_json::from_slice::<Response>(message.get_payload_bytes());
+            let answer = serde_json::from_slice::<Response<T>>(message.get_payload_bytes());
             if let Some(answer) = answer.ok().filter(|a| a.request_id == id) {
                 servers -= 1;
                 sockets.extend(answer.sockets.into_iter().flatten());
