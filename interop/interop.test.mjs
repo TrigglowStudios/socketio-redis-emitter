@@ -62,3 +62,18 @@ test('counts a socket in several rooms once', async () => assert.equal(await cou
 test('counts everyone in the namespace', async () => assert.equal(await count('/admin', '-'), 2));
 test('counts nobody in an empty room', async () => assert.equal(await count('/', 'nobody'), 0));
 test('counts nobody without servers', async () => assert.equal(await count('/other', 'all'), 0));
+
+// Last: it leaves the servers without some of their clients.
+const disconnect = async (...args) => {
+  const gone = [];
+  for (const [name, socket] of Object.entries(clients)) socket.once('disconnect', (reason) => gone.push([name, reason]));
+  execFileSync(path.join(path.dirname(bin), 'disconnect'), args);
+  await new Promise((r) => setTimeout(r, 200));
+  for (const socket of Object.values(clients)) socket.off('disconnect');
+  return gone.sort();
+};
+test('disconnects nobody from an empty room', async () => assert.deepEqual(await disconnect('/', 'nobody', '-', 'true'), []));
+test('disconnects a room, except another, from its namespace', async () =>
+  assert.deepEqual(await disconnect('/admin', 'all', 'server2', 'false'), [['/admin1', 'io server disconnect']]));
+test('closes the connection of a room on every server', async () =>
+  assert.deepEqual((await disconnect('/', 'all', '-', 'true')).map(([name]) => name).filter((name) => /^\/\d/.test(name)), ['/1', '/2']));

@@ -42,10 +42,18 @@ let online = tokio::time::timeout(Duration::from_secs(1), io.to("room1").sockets
 println!("{} clients in room1", online.len());
 ```
 
+### Disconnect
+
+```rust
+io.to("room1").disconnect(true).await?;
+```
+
+`true` closes the whole connection; `false`, only this namespace.
+
 ## Limits
 
 - Only the classic adapter (`createAdapter`), not the sharded or Redis Streams ones.
-- It emits and counts. It doesn't join, leave or disconnect sockets, and it can't ask for an acknowledgement.
+- It doesn't make sockets join or leave rooms, and it can't ask for an acknowledgement.
 - Redis pub/sub keeps nothing: a message published while a server is disconnected from Redis is lost for its clients.
 
 ## Tests

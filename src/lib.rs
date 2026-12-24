@@ -29,6 +29,8 @@ const EVENT: u8 = 2;
 const UID: &str = "emitter";
 /// The request that asks each server for the sockets it has in some rooms.
 const SOCKETS: u8 = 0;
+/// The request that disconnects them.
+const DISCONNECT: u8 = 4;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,6 +39,14 @@ struct Request<'a> {
     request_id: &'a str,
     r#type: u8,
     rooms: &'a [String],
+}
+
+#[derive(Serialize)]
+struct Disconnect<'a> {
+    uid: &'a str,
+    r#type: u8,
+    opts: Options<'a>,
+    close: bool,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +171,7 @@ impl<C: ConnectionLike + Clone> Emitter<C> {
 }
 
 /// One message being addressed.
-#[must_use = "nothing is sent until `emit`"]
+#[must_use = "nothing is sent until `emit`, `disconnect` or `sockets`"]
 pub struct Broadcast<'a, C> {
     emitter: &'a Emitter<C>,
     rooms: Vec<String>,
@@ -209,6 +219,26 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
             .map_err(Error::Redis)
     }
 
+    /// Disconnects the clients from the namespace, on every server. With `close`, their whole connection: they don't
+    /// reconnect by themselves either way. What was emitted to them before arrives first.
+    ///
+    /// Nobody confirms it: a server that is disconnected from Redis keeps its clients.
+    pub async fn disconnect(self, close: bool) -> Result<(), Error> {
+        let request = Disconnect {
+            uid: UID,
+            r#type: DISCONNECT,
+            opts: self.options(),
+            close,
+        };
+        let mut connection = self.emitter.connection.clone();
+        redis::cmd("PUBLISH")
+            .arg(self.requests())
+            .arg(json(&request)?)
+            .query_async::<()>(&mut connection)
+            .await
+            .map_err(Error::Redis)
+    }
+
     /// The ids of the sockets that are in any of the rooms (or in the namespace, with no rooms), on every server. Nothing
     /// is sent to them, and `except` isn't taken into account.
     ///
@@ -218,7 +248,7 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
     /// until Redis notices.
     pub async fn sockets(self, client: &redis::Client) -> Result<HashSet<String>, Error> {
         let Emitter { key, namespace, .. } = self.emitter;
-        let requests = format!("{key}-request#{namespace}#");
+        let requests = self.requests();
         let responses = format!("{key}-response#{namespace}#");
         let id = request_id();
         let request = Request {
@@ -227,8 +257,7 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
             r#type: SOCKETS,
             rooms: &self.rooms,
         };
-        let request = serde_json::to_vec(&request)
-            .map_err(|e| Error::Redis(std::io::Error::from(e).into()))?;
+        let request = json(&request)?;
 
         let mut answers = client.get_async_pubsub().await.map_err(Error::Redis)?;
         // Servers with `publishOnSpecificResponseChannel` answer in the second one.
@@ -260,6 +289,19 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
         Ok(sockets)
     }
 
+    /// Where the servers listen for what they have to do.
+    fn requests(&self) -> String {
+        format!("{}-request#{}#", self.emitter.key, self.emitter.namespace)
+    }
+
+    fn options(&self) -> Options<'_> {
+        Options {
+            rooms: &self.rooms,
+            except: &self.except,
+            flags: self.flags,
+        }
+    }
+
     /// A single room gets its own channel, so servers with nobody in it skip the message without decoding it.
     fn channel(&self) -> String {
         let base = format!("{}#{}#", self.emitter.key, self.emitter.namespace);
@@ -275,14 +317,13 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
             data: (event, payload),
             nsp: &self.emitter.namespace,
         };
-        let options = Options {
-            rooms: &self.rooms,
-            except: &self.except,
-            flags: self.flags,
-        };
         // Field names, not positions: the servers read these as JavaScript objects.
-        rmp_serde::to_vec_named(&(UID, packet, options)).map_err(Error::Payload)
+        rmp_serde::to_vec_named(&(UID, packet, self.options())).map_err(Error::Payload)
     }
+}
+
+fn json(request: &impl Serialize) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(request).map_err(|e| Error::Redis(std::io::Error::from(e).into()))
 }
 
 /// Different for every request of every process.
