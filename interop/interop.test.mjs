@@ -1,9 +1,10 @@
 // Two real Socket.IO servers sharing @socket.io/redis-adapter: what this crate emits must reach the right clients of
-// both, once. Needs a Redis (REDIS_URL) and `cargo build --example emit`.
+// both, once. Needs a Redis (REDIS_URL) and `cargo build --examples`.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { after, before, beforeEach, test } from 'node:test';
+import { promisify } from 'node:util';
 import { createAdapter } from '@socket.io/redis-adapter';
 import { Redis } from 'ioredis';
 import { Server } from 'socket.io';
@@ -11,6 +12,7 @@ import { io as connect } from 'socket.io-client';
 
 const url = process.env.REDIS_URL ?? 'redis://127.0.0.1:6379';
 const bin = process.env.EMIT_BIN ?? path.resolve(import.meta.dirname, '../target/debug/examples/emit');
+const counter = path.join(path.dirname(bin), 'sockets');
 const closers = [];
 const clients = {};
 let got = [];
@@ -21,7 +23,7 @@ before(async () => {
     const sub = pub.duplicate();
     // Subscribing on a connection that is still opening can fail (ioredis' ready check runs in subscriber mode).
     await Promise.all([pub, sub].map((c) => new Promise((r) => c.once('ready', r))));
-    const server = new Server(0, { adapter: createAdapter(pub, sub) });
+    const server = new Server(0, { adapter: createAdapter(pub, sub, { publishOnSpecificResponseChannel: s === '2' }) });
     closers.push(() => (server.close(), pub.disconnect(), sub.disconnect()));
     const port = server.httpServer.address().port;
     for (const nsp of ['/', '/admin']) {
@@ -52,3 +54,11 @@ test('several rooms, once per client', async () => assert.deepEqual(await emit('
 test('everyone in the namespace', async () => assert.deepEqual(await emit('/admin', '-', '-'), ['/admin1', '/admin2']));
 test('except a room', async () => assert.deepEqual(await emit('/', '-', 'server2'), ['/1']));
 test('a room nobody is in', async () => assert.deepEqual(await emit('/', 'nobody', '-'), []));
+
+// The servers that answer live in this process: it can't stop to wait.
+const count = async (...args) => Number((await promisify(execFile)(counter, args, { timeout: 5000 })).stdout);
+test('counts the sockets of a room on every server', async () => assert.equal(await count('/', 'all'), 2));
+test('counts a socket in several rooms once', async () => assert.equal(await count('/', 'server1,all'), 2));
+test('counts everyone in the namespace', async () => assert.equal(await count('/admin', '-'), 2));
+test('counts nobody in an empty room', async () => assert.equal(await count('/', 'nobody'), 0));
+test('counts nobody without servers', async () => assert.equal(await count('/other', 'all'), 0));

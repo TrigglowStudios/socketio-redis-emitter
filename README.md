@@ -31,10 +31,21 @@ It works with any async connection of the [`redis`](https://crates.io/crates/red
 
 It runs on Tokio by default; for smol, use `default-features = false, features = ["smol"]`. Needs Rust 1.88 or later.
 
+### Who is connected
+
+`sockets` asks every server for the ids of the sockets in some rooms. It opens a Redis connection for the answers and waits
+for all of them, so give it a time limit:
+
+```rust
+let client = redis::Client::open("redis://127.0.0.1")?;
+let online = tokio::time::timeout(Duration::from_secs(1), io.to("room1").sockets(&client)).await??;
+println!("{} clients in room1", online.len());
+```
+
 ## Limits
 
 - Only the classic adapter (`createAdapter`), not the sharded or Redis Streams ones.
-- It emits. It doesn't join, leave or disconnect sockets, and it can't ask for an acknowledgement.
+- It emits and counts. It doesn't join, leave or disconnect sockets, and it can't ask for an acknowledgement.
 - Redis pub/sub keeps nothing: a message published while a server is disconnected from Redis is lost for its clients.
 
 ## Tests

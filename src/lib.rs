@@ -16,13 +16,35 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use futures_util::StreamExt;
 use redis::aio::ConnectionLike;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Socket.IO's EVENT packet type.
 const EVENT: u8 = 2;
 /// A server ignores messages with its own id (six random characters), never this one.
 const UID: &str = "emitter";
+/// The request that asks each server for the sockets it has in some rooms.
+const SOCKETS: u8 = 0;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Request<'a> {
+    uid: &'a str,
+    request_id: &'a str,
+    r#type: u8,
+    rooms: &'a [String],
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Response {
+    request_id: String,
+    sockets: Option<Vec<String>>,
+}
 
 #[derive(Serialize)]
 struct Packet<'a, T: ?Sized> {
@@ -187,6 +209,57 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
             .map_err(Error::Redis)
     }
 
+    /// The ids of the sockets that are in any of the rooms (or in the namespace, with no rooms), on every server. Nothing
+    /// is sent to them, and `except` isn't taken into account.
+    ///
+    /// Answers come through pub/sub, which needs a connection of its own: `client` opens it, for this call only.
+    ///
+    /// It waits until every server has answered, so give it a time limit: one that has just died counts as a server
+    /// until Redis notices.
+    pub async fn sockets(self, client: &redis::Client) -> Result<HashSet<String>, Error> {
+        let Emitter { key, namespace, .. } = self.emitter;
+        let requests = format!("{key}-request#{namespace}#");
+        let responses = format!("{key}-response#{namespace}#");
+        let id = request_id();
+        let request = Request {
+            uid: UID,
+            request_id: &id,
+            r#type: SOCKETS,
+            rooms: &self.rooms,
+        };
+        let request = serde_json::to_vec(&request)
+            .map_err(|e| Error::Redis(std::io::Error::from(e).into()))?;
+
+        let mut answers = client.get_async_pubsub().await.map_err(Error::Redis)?;
+        // Servers with `publishOnSpecificResponseChannel` answer in the second one.
+        let own = format!("{responses}{UID}#");
+        let channels = [responses, own];
+        answers.subscribe(&channels).await.map_err(Error::Redis)?;
+
+        let mut connection = self.emitter.connection.clone();
+        let mut servers: usize = redis::cmd("PUBLISH")
+            .arg(requests)
+            .arg(request)
+            .query_async(&mut connection)
+            .await
+            .map_err(Error::Redis)?;
+        let mut sockets = HashSet::new();
+        let mut answers = answers.on_message();
+        while servers > 0 {
+            let Some(message) = answers.next().await else {
+                let gone = std::io::Error::from(std::io::ErrorKind::ConnectionAborted);
+                return Err(Error::Redis(gone.into()));
+            };
+            // Answers to the servers' own requests come here too, some of them in MessagePack.
+            let answer = serde_json::from_slice::<Response>(message.get_payload_bytes());
+            if let Some(answer) = answer.ok().filter(|a| a.request_id == id) {
+                servers -= 1;
+                sockets.extend(answer.sockets.into_iter().flatten());
+            }
+        }
+        Ok(sockets)
+    }
+
     /// A single room gets its own channel, so servers with nobody in it skip the message without decoding it.
     fn channel(&self) -> String {
         let base = format!("{}#{}#", self.emitter.key, self.emitter.namespace);
@@ -210,4 +283,12 @@ impl<C: ConnectionLike + Clone> Broadcast<'_, C> {
         // Field names, not positions: the servers read these as JavaScript objects.
         rmp_serde::to_vec_named(&(UID, packet, options)).map_err(Error::Payload)
     }
+}
+
+/// Different for every request of every process.
+fn request_id() -> String {
+    static SENT: AtomicU64 = AtomicU64::new(0);
+    let sent = SENT.fetch_add(1, Ordering::Relaxed);
+    let random = RandomState::new().hash_one(sent);
+    format!("{UID}-{random:016x}-{sent}")
 }
